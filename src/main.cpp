@@ -1,4 +1,3 @@
-
 #include <Arduino.h>
 #include "esp32-hal-cpu.h"
 #include "altura.h"
@@ -14,8 +13,8 @@
 
 float ALTURA_REFERENCIA = 2.0f;
 float PWM_BASE = 190.0f;
-float KP = 50.0f;
-float KD = 4.5f;
+float KP = 15.0f;
+float KD = 3.0f;
 float polo = 0.8;
 
 const float KP_MIN = 0.0f;
@@ -30,7 +29,7 @@ const float PWM_BASE_MIN = 0.0f;
 const float PWM_BASE_MAX = 230.0f;
 
 const int PWM_MIN = 0;
-const int PWM_MAX = 245;
+const int PWM_MAX = 250;
 
 const unsigned long INTERVALO_CONTROLE = 1000;
 const unsigned long INTERVALO_PRINT = 25000;
@@ -245,10 +244,6 @@ void loop() {
         float media = (sensor1 + sensor2) / 2.0f;
         float alturaAtual = calcularAltura(media);
 
-        // if (alturaAtual > ALTURA_REFERENCIA) {
-        //     alturaAtual = ALTURA_REFERENCIA + (alturaAtual - ALTURA_REFERENCIA)/2;
-        // }
-
         if (primeiraLeitura) {
             alturaFiltrada = alturaAtual;
             alturaFiltradaAnterior = alturaAtual;
@@ -269,22 +264,15 @@ void loop() {
         alturaFiltradaAnterior = alturaFiltrada;
 
         float erro = ALTURA_REFERENCIA - alturaFiltrada;
-        
-        // if (erro < 0)
-        // {
-        //     erro = erro/2;
-        // }
 
-        pwmCalculado = PWM_BASE + KP * erro - KD * velocidade;
+        float pwmPD = PWM_BASE + KP * erro - KD * velocidade;
+        pwmPD = constrain(pwmPD, PWM_MIN, PWM_MAX);
 
-        pwmCalculado = constrain(pwmCalculado, PWM_MIN, PWM_MAX);
+        float fatorPartida = constrain((1.65f - alturaFiltrada) / 0.25f, 0.0f, 1.0f);
+        pwmCalculado = pwmPD + fatorPartida * (PWM_MAX - pwmPD);
 
-        if (alturaFiltrada >= 3.45f) {
+        if (alturaFiltrada >= 3.00f) {
             pwmCalculado = 0;
-        }
-
-        if (alturaFiltrada <= 1.40f) {
-            pwmCalculado = PWM_MAX;
         }
 
         analogWrite(ENA, (int)pwmCalculado);

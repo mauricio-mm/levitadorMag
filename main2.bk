@@ -1,0 +1,75 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "esp32-hal-cpu.h"
+#include "Adafruit_VL53L0X.h"
+
+#define SENSOR1_PIN 32
+
+#define SDA_PIN 21
+#define SCL_PIN 19
+
+#define MOTOR_IN1 22
+#define MOTOR_IN2 23
+#define ENA 25
+
+Adafruit_VL53L0X sensor;
+
+const float DISTANCIA_ZERO = 5.071f;
+const unsigned long TIMING_BUDGET = 30000;
+
+void setup() {
+    Serial.begin(115200);
+    setCpuFrequencyMhz(240);
+
+    pinMode(SENSOR1_PIN, INPUT);
+    analogReadResolution(12);
+
+    pinMode(MOTOR_IN1, OUTPUT);
+    pinMode(MOTOR_IN2, OUTPUT);
+    pinMode(ENA, OUTPUT);
+
+    digitalWrite(MOTOR_IN1, LOW);
+    digitalWrite(MOTOR_IN2, LOW);
+    analogWrite(ENA, 0);
+
+    Wire.begin(SDA_PIN, SCL_PIN, 400000);
+    Wire.setTimeOut(25);
+
+    if (!sensor.begin(0x29, false, &Wire, Adafruit_VL53L0X::VL53L0X_SENSE_HIGH_SPEED)) {
+        Serial.println("Sensor de distancia nao encontrado!");
+        while (1) delay(100);
+    }
+
+    if (!sensor.setMeasurementTimingBudgetMicroSeconds(TIMING_BUDGET)) {
+        Serial.println("Erro no Timing Budget");
+        while (1) delay(100);
+    }
+
+    if (sensor.setDeviceMode(VL53L0X_DEVICEMODE_CONTINUOUS_RANGING) != VL53L0X_ERROR_NONE ||
+        sensor.startMeasurement() != VL53L0X_ERROR_NONE) {
+        Serial.println("Erro ao iniciar medicoes");
+        while (1) delay(100);
+    }
+
+    Serial.println("Tempo_ms,ADC_Hall,Distancia_cm,Altura_cm,PWM");
+}
+
+void loop() {
+    if (!sensor.isRangeComplete()) {
+        delay(1);
+        return;
+    }
+
+    uint16_t distanciaMM = sensor.readRangeResult();
+
+    if (sensor.readRangeStatus() != 0 || sensor.Status != VL53L0X_ERROR_NONE) {
+        return;
+    }
+
+    int adcHall = analogRead(SENSOR1_PIN);
+
+    float distanciaCM = distanciaMM / 10.0f;
+    float altura = distanciaCM - DISTANCIA_ZERO;
+
+    Serial.printf("%lu,%d,%.3f,%.3f,0\n", millis(), adcHall, distanciaCM, altura);
+}

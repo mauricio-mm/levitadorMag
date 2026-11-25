@@ -5,16 +5,15 @@
 #include <stdio.h>
 
 #define SENSOR1_PIN 32
-#define SENSOR2_PIN 33
 
 #define MOTOR_IN1 22
 #define MOTOR_IN2 23
 #define ENA 25
 
-float ALTURA_REFERENCIA = 2.0f;
-float PWM_BASE = 190.0f;
-float KP = 15.0f;
-float KD = 3.0f;
+float ALTURA_REFERENCIA = 1.5f;
+float PWM_BASE = 167.0f;
+float KP = 25.0f;
+float KD = 1.0f;
 float polo = 0.8;
 
 const float KP_MIN = 0.0f;
@@ -29,7 +28,7 @@ const float PWM_BASE_MIN = 0.0f;
 const float PWM_BASE_MAX = 230.0f;
 
 const int PWM_MIN = 0;
-const int PWM_MAX = 250;
+const int PWM_MAX = 240;
 
 const unsigned long INTERVALO_CONTROLE = 1000;
 const unsigned long INTERVALO_PRINT = 25000;
@@ -38,12 +37,15 @@ float velocidade = 0.0f;
 float alturaAnteriorVelocidade = 0.0f;
 
 unsigned long ultimoCalculoVelocidade = 0;
-const unsigned long INTERVALO_VELOCIDADE = 10000;
+const unsigned long INTERVALO_VELOCIDADE = 5000;
 
 float alturaAtual = 0;
 float alturaFiltrada = 0.0f;
 float alturaFiltradaAnterior = 0.0f;
 float pwmCalculado = 0.0f;
+
+float velocidadeBruta = 0.0f;
+float poloVelocidade = 0.4f;
 
 bool controleAtivo = false;
 bool primeiraLeitura = true;
@@ -61,10 +63,8 @@ void desligarMotor() {
 
 void iniciarControle() {
     int sensor1 = analogRead(SENSOR1_PIN);
-    int sensor2 = analogRead(SENSOR2_PIN);
 
-    float media = (sensor1 + sensor2) / 2.0f;
-    alturaAtual = calcularAltura(media);
+    alturaAtual = calcularAltura(sensor1);
 
     primeiraLeitura = false;
     ultimoControle = micros();
@@ -196,10 +196,8 @@ void setup() {
     analogReadResolution(12);
 
     analogSetPinAttenuation(SENSOR1_PIN, ADC_11db);
-    analogSetPinAttenuation(SENSOR2_PIN, ADC_11db);
 
     pinMode(SENSOR1_PIN, INPUT);
-    pinMode(SENSOR2_PIN, INPUT);
 
     pinMode(MOTOR_IN1, OUTPUT);
     pinMode(MOTOR_IN2, OUTPUT);
@@ -239,10 +237,8 @@ void loop() {
         ultimoControle = agora;                 
 
         int sensor1 = analogRead(SENSOR1_PIN);
-        int sensor2 = analogRead(SENSOR2_PIN);
 
-        float media = (sensor1 + sensor2) / 2.0f;
-        float alturaAtual = calcularAltura(media);
+        float alturaAtual = calcularAltura(sensor1);
 
         if (primeiraLeitura) {
             alturaFiltrada = alturaAtual;
@@ -255,24 +251,33 @@ void loop() {
         if (agora - ultimoCalculoVelocidade >= INTERVALO_VELOCIDADE) {
             float dtVelocidade = (agora - ultimoCalculoVelocidade) / 1000000.0f;
 
-            velocidade = (alturaFiltrada - alturaAnteriorVelocidade) / dtVelocidade;
+            velocidadeBruta = (alturaFiltrada - alturaAnteriorVelocidade) / dtVelocidade;
+
+            velocidade = poloVelocidade * velocidade + (1.0f - poloVelocidade) * velocidadeBruta;
 
             alturaAnteriorVelocidade = alturaFiltrada;
             ultimoCalculoVelocidade = agora;
-        }        
+        }    
 
         alturaFiltradaAnterior = alturaFiltrada;
 
         float erro = ALTURA_REFERENCIA - alturaFiltrada;
 
-        float pwmPD = PWM_BASE + KP * erro - KD * velocidade;
-        pwmPD = constrain(pwmPD, PWM_MIN, PWM_MAX);
+        float P = KP * erro;
+        float D = -KD * velocidade;
 
-        float fatorPartida = constrain((1.65f - alturaFiltrada) / 0.25f, 0.0f, 1.0f);
-        pwmCalculado = pwmPD + fatorPartida * (PWM_MAX - pwmPD);
+        float fatorPartida = constrain(erro / ALTURA_REFERENCIA, 0.0f, 1.0f);
+
+        float ganhoPartida = max(0.0f, PWM_MAX - (PWM_BASE + KP * ALTURA_REFERENCIA));
+
+        float compensacao = ganhoPartida * fatorPartida * fatorPartida;
+
+        float pwmPD = PWM_BASE + P + D + compensacao;
+
+        pwmCalculado = constrain(pwmPD, (float)PWM_MIN, (float)PWM_MAX);
 
         if (alturaFiltrada >= 3.00f) {
-            pwmCalculado = 0;
+            pwmCalculado = 0.0f;
         }
 
         analogWrite(ENA, (int)pwmCalculado);

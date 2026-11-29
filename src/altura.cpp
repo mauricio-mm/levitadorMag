@@ -1,5 +1,4 @@
-#ifndef ALTURA_H
-#define ALTURA_H
+#include "altura.h"
 
 const int TOTAL_PONTOS = 19;
 
@@ -67,4 +66,30 @@ float calcularAltura(float adc) {
     return -1.0f;
 }
 
-#endif
+// Linearizacao local na escala da calibracao original.
+static const float ADC_EQ = 2541.22f;
+static const float ALTURA_EQ = 1.55f;
+static const float GANHO_HALL = 0.003167f;
+
+static float alturaLinear(float adc) {
+    return ALTURA_EQ + GANHO_HALL * (adc - ADC_EQ);
+}
+
+// Transicao cubica de Hermite: continuidade de altura e inclinacao.
+static float transicao(float adc, float a, float b, float ya, float yb, float ma, float mb) {
+    float t = (adc - a) / (b - a);
+    float t2 = t * t, t3 = t2 * t;
+    return (2 * t3 - 3 * t2 + 1) * ya + (t3 - 2 * t2 + t) * (b - a) * ma
+        + (-2 * t3 + 3 * t2) * yb + (t3 - t2) * (b - a) * mb;
+}
+
+float calcularAlturaControle(float adc) {
+    if (adc <= 2450.0f || adc >= 2650.0f) return calcularAltura(adc);
+    if (adc < 2500.0f) {
+        const float m = (alturaCalibrada[8] - alturaCalibrada[7]) / (adcCalibrado[8] - adcCalibrado[7]);
+        return transicao(adc, 2450.0f, 2500.0f, calcularAltura(2450.0f), alturaLinear(2500.0f), m, GANHO_HALL);
+    }
+    if (adc <= 2600.0f) return alturaLinear(adc);
+    const float m = (alturaCalibrada[11] - alturaCalibrada[10]) / (adcCalibrado[11] - adcCalibrado[10]);
+    return transicao(adc, 2600.0f, 2650.0f, alturaLinear(2600.0f), calcularAltura(2650.0f), GANHO_HALL, m);
+}

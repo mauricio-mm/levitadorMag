@@ -57,7 +57,7 @@ static void emitirEvento(char tipo, float a = 0, float b = 0, float c = 0) {
     evento.a = a;
     evento.b = b;
     evento.c = c;
-    if (tipo == 'p' || tipo == 'f') evento.resumo = resumo;
+    if (tipo == 'p' || tipo == 'f' || tipo == 'l') evento.resumo = resumo;
     xQueueSend(filaEventos, &evento, 0);
 }
 
@@ -98,13 +98,20 @@ static void pararControle(char motivo) {
 
 static void iniciarControle() {
     if (controleAtivo) return;
-    float altura = calcularAltura(analogRead(SENSOR1_PIN));
-    if (!isfinite(altura) || altura < 0.0f) {
+    resumo = {};
+    int adcHall = analogRead(SENSOR1_PIN);
+    float altura = calcularAlturaControle(adcHall);
+    float alturaSeguranca = calcularAltura(adcHall);
+    if (!isfinite(altura) || altura < 0.0f || !isfinite(alturaSeguranca) || alturaSeguranca < 0.0f) {
         desligarMotor();
         emitirEvento('f');
         return;
     }
-    resumo = {};
+    if (alturaSeguranca >= 3.00f) {
+        desligarMotor();
+        emitirEvento('l');
+        return;
+    }
     alturaFiltrada = alturaFiltradaAnterior = alturaAnteriorVelocidade = altura;
     velocidade = velocidadeBruta = 0.0f;
     ultimoControle = ultimoCalculoVelocidade = ultimoPrint = micros();
@@ -180,8 +187,9 @@ void executarControle() {
     acumular(resumo.controle, dtControle);
 
     int adcHall = analogRead(SENSOR1_PIN);
-    float alturaAtual = calcularAltura(adcHall);
-    if (!isfinite(alturaAtual) || alturaAtual < 0.0f) {
+    float alturaAtual = calcularAlturaControle(adcHall);
+    float alturaSeguranca = calcularAltura(adcHall);
+    if (!isfinite(alturaAtual) || alturaAtual < 0.0f || !isfinite(alturaSeguranca) || alturaSeguranca < 0.0f) {
         pararControle('f');
         return;
     }
@@ -199,8 +207,17 @@ void executarControle() {
     }
     alturaFiltradaAnterior = alturaFiltrada;
 
+    // Protecao independente da escala do PD; exige novo comando s.
+    if (alturaSeguranca >= 3.00f) {
+        desligarMotor();
+        Log log = {agora, alturaFiltrada, ALTURA_REFERENCIA, ALTURA_REFERENCIA - alturaFiltrada, velocidade, PWM_BASE, KP, KD, 0, adcHall};
+        if (xQueueSend(filaLogs, &log, 0) != pdPASS) resumo.logsPerdidos++;
+        xQueueReset(filaComandos);
+        pararControle('l');
+        return;
+    }
+
     atualizarPulso(agora);
-    if (alturaFiltrada >= 3.00f) cancelarPulso('l', agora);
 
     // Mesma lei de controle da versao original.
     float erro = ALTURA_REFERENCIA - alturaFiltrada;
@@ -211,7 +228,6 @@ void executarControle() {
     float compensacao = ganhoPartida * fatorPartida * fatorPartida;
     float pwmPD = PWM_BASE + P + D + compensacao;
     pwmCalculado = constrain(pwmPD, (float)PWM_MIN, (float)PWM_MAX);
-    if (alturaFiltrada >= 3.00f) pwmCalculado = 0.0f;
 
     int pwmAplicado = (int)pwmCalculado;
     analogWrite(ENA, pwmAplicado);

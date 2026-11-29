@@ -13,8 +13,9 @@ static void imprimirEstatistica(const char *nome, const Estatistica &e) {
 static void imprimirEvento(const Evento &evento) {
     switch (evento.tipo) {
         case 's': Serial.println("Controle iniciado"); break;
-        case 'p': case 'f':
-            Serial.println(evento.tipo == 'p' ? "Controle pausado. PWM desligado" : "Falha na leitura. PWM desligado");
+        case 'p': case 'f': case 'l':
+            Serial.println(evento.tipo == 'p' ? "Controle pausado. PWM desligado" :
+                evento.tipo == 'l' ? "Limite superior. PWM desligado; envie s para reiniciar" : "Falha na leitura. PWM desligado");
             imprimirEstatistica("Controle", evento.resumo.controle);
             imprimirEstatistica("Derivativo", evento.resumo.derivativo);
             Serial.printf("Disparos descartados: N/A (sem timer) | Logs descartados: %lu\n",
@@ -52,7 +53,7 @@ static void tarefaSerial(void *) {
         Evento evento;
         while (xQueueReceive(filaEventos, &evento, 0) == pdPASS) {
             // Ao parar, imprime os logs pendentes antes do resumo.
-            if (evento.tipo == 'p' || evento.tipo == 'f') {
+            if (evento.tipo == 'p' || evento.tipo == 'f' || evento.tipo == 'l') {
                 Log log;
                 for (int i = 0; i < 32 && xQueueReceive(filaLogs, &log, 0) == pdPASS; i++) {
                     imprimirLogCSV(log);

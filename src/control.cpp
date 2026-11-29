@@ -13,14 +13,15 @@
 float ALTURA_REFERENCIA = 1.55f;
 float PWM_BASE = 169.0f;
 float KP = 29.0f;
-float KD = 1.1f;
+float KD = 1.2f;
 static float polo = 0.7f;
-static float poloVelocidade = 0.4f;
+static float poloVelocidade = 0.69314f;
+static float beta = 0.367f;
 
 const int PWM_MIN = 0;
 const int PWM_MAX = 240;
 const uint32_t INTERVALO_CONTROLE = 1000;
-const uint32_t INTERVALO_VELOCIDADE = 5000;
+static uint32_t INTERVALO_VELOCIDADE = 2000;
 const uint32_t INTERVALO_PRINT = 10000;
 
 // Primeiro valide a levitacao sem pulso. Depois altere para true.
@@ -120,7 +121,7 @@ static void iniciarControle() {
     pulsoEmCurso = false;
     pulsoPendente = HABILITAR_PULSO && referenciaOriginal + AMPLITUDE_PULSO < 3.0f;
     controleAtivo = true;
-    emitirEvento('s');
+    emitirEvento('s', beta, poloVelocidade, INTERVALO_VELOCIDADE / 1000.0f);
 }
 
 static void aplicarComando(const Comando &cmd) {
@@ -128,6 +129,20 @@ static void aplicarComando(const Comando &cmd) {
     else if (cmd.tipo == 'x') {
         if (pulsoPendente) cancelarPulso('x', micros());
         else emitirEvento('x');
+    }
+    else if (cmd.tipo == 'v' || cmd.tipo == 'b') {
+        // Alterar a estrutura do controlador somente com PWM desligado.
+        if (controleAtivo) { emitirEvento('q'); return; }
+        if (cmd.tipo == 'v') {
+            if (cmd.a != 1 && cmd.a != 2 && cmd.a != 3 && cmd.a != 5) return;
+            INTERVALO_VELOCIDADE = (uint32_t)(cmd.a * 1000.0f);
+            poloVelocidade = powf(0.4f, cmd.a / 5.0f);
+            emitirEvento('V', cmd.a, poloVelocidade);
+        } else {
+            if (!isfinite(cmd.a) || cmd.a < 0.3f || cmd.a > 1.0f) return;
+            beta = cmd.a;
+            emitirEvento('B', beta);
+        }
     }
     else if (pulsoPendente) emitirEvento('b');
     else if (cmd.tipo == 'c') {
@@ -219,12 +234,15 @@ void executarControle() {
 
     atualizarPulso(agora);
 
-    // Mesma lei de controle da versao original.
-    float erro = ALTURA_REFERENCIA - alturaFiltrada;
-    float P = KP * erro;
+    // PD 2DOF em torno da referencia inicial: beta atua apenas na variacao de r.
+    // Com beta=1, a lei original e preservada, inclusive a partida.
+    float referenciaEfetiva = beta == 1.0f ? ALTURA_REFERENCIA : referenciaOriginal + beta * (ALTURA_REFERENCIA - referenciaOriginal);
+    float erro = ALTURA_REFERENCIA - alturaFiltrada; // erro de rastreamento para log
+    float erroControle = referenciaEfetiva - alturaFiltrada;
+    float P = KP * erroControle;
     float D = -KD * velocidade;
-    float fatorPartida = constrain(erro / ALTURA_REFERENCIA, 0.0f, 1.0f);
-    float ganhoPartida = max(0.0f, PWM_MAX - (PWM_BASE + KP * ALTURA_REFERENCIA));
+    float fatorPartida = constrain(erroControle / referenciaEfetiva, 0.0f, 1.0f);
+    float ganhoPartida = max(0.0f, PWM_MAX - (PWM_BASE + KP * referenciaEfetiva));
     float compensacao = ganhoPartida * fatorPartida * fatorPartida;
     float pwmPD = PWM_BASE + P + D + compensacao;
     pwmCalculado = constrain(pwmPD, (float)PWM_MIN, (float)PWM_MAX);

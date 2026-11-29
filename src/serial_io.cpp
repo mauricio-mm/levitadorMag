@@ -12,7 +12,10 @@ static void imprimirEstatistica(const char *nome, const Estatistica &e) {
 
 static void imprimirEvento(const Evento &evento) {
     switch (evento.tipo) {
-        case 's': Serial.println("Controle iniciado"); break;
+        case 's':
+            Serial.println("Controle iniciado");
+            Serial.printf("[CONFIG PD] Beta: %.3f | PoloVel: %.5f | Periodo D: %.0f ms\n", evento.a, evento.b, evento.c);
+            break;
         case 'p': case 'f': case 'l':
             Serial.println(evento.tipo == 'p' ? "Controle pausado. PWM desligado" :
                 evento.tipo == 'l' ? "Limite superior. PWM desligado; envie s para reiniciar" : "Falha na leitura. PWM desligado");

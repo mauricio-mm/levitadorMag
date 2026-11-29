@@ -1,0 +1,243 @@
+#include <Arduino.h>
+#include "esp32-hal-cpu.h"
+#include "control.h"
+#include "altura.h"
+#include <math.h>
+#include <freertos/task.h>
+
+#define SENSOR1_PIN 32
+#define MOTOR_IN1 22
+#define MOTOR_IN2 23
+#define ENA 25
+
+float ALTURA_REFERENCIA = 1.55f;
+float PWM_BASE = 169.0f;
+float KP = 29.0f;
+float KD = 1.1f;
+static float polo = 0.7f;
+static float poloVelocidade = 0.4f;
+
+const int PWM_MIN = 0;
+const int PWM_MAX = 240;
+const uint32_t INTERVALO_CONTROLE = 1000;
+const uint32_t INTERVALO_VELOCIDADE = 5000;
+const uint32_t INTERVALO_PRINT = 10000;
+
+// Primeiro valide a levitacao sem pulso. Depois altere para true.
+const bool HABILITAR_PULSO = true;
+const uint32_t ESPERA_PULSO = 10000000UL;
+const uint32_t DURACAO_PULSO = 2000000UL;
+const float AMPLITUDE_PULSO = 0.1f;
+
+// Estado do controle: acessado exclusivamente pelo loop Arduino (apos setup).
+static bool controleAtivo = false;
+static bool pulsoPendente = false, pulsoEmCurso = false;
+static float referenciaOriginal = 0;
+static float alturaFiltrada = 0, alturaFiltradaAnterior = 0;
+static float velocidade = 0, velocidadeBruta = 0, alturaAnteriorVelocidade = 0;
+static float pwmCalculado = 0;
+static uint32_t ultimoControle = 0, ultimoCalculoVelocidade = 0;
+static uint32_t ultimoPrint = 0, inicioEnsaio = 0, inicioPulso = 0;
+
+static Resumo resumo = {};
+QueueHandle_t filaComandos = NULL, filaParada = NULL;
+QueueHandle_t filaLogs = NULL, filaEventos = NULL;
+
+static void acumular(Estatistica &e, uint32_t dt) {
+    if (e.n == 0 || dt < e.minimo) e.minimo = dt;
+    if (dt > e.maximo) e.maximo = dt;
+    e.n++;
+    e.soma += dt;
+}
+
+// Nenhuma operacao de Serial no ciclo de controle.
+static void emitirEvento(char tipo, float a = 0, float b = 0, float c = 0) {
+    Evento evento = {};
+    evento.tipo = tipo;
+    evento.a = a;
+    evento.b = b;
+    evento.c = c;
+    if (tipo == 'p' || tipo == 'f') evento.resumo = resumo;
+    xQueueSend(filaEventos, &evento, 0);
+}
+
+// Registra a transicao da referencia, sem escrever na Serial.
+static void emitirEventoPulso(char tipo, uint32_t agora, uint32_t duracao = 0, char motivo = 0) {
+    Evento evento = {};
+    evento.tipo = tipo;
+    evento.a = ALTURA_REFERENCIA;
+    evento.tempo = agora;
+    evento.tempoEnsaio = agora - inicioEnsaio;
+    evento.duracaoPulso = duracao;
+    evento.motivo = motivo;
+    if (xQueueSend(filaEventos, &evento, 0) != pdPASS) resumo.eventosPulsoPerdidos++;
+}
+
+static void cancelarPulso(char motivo, uint32_t agora) {
+    if (!pulsoPendente) return;
+    bool iniciou = pulsoEmCurso;
+    uint32_t duracao = iniciou ? agora - inicioPulso : 0;
+    ALTURA_REFERENCIA = referenciaOriginal;
+    pulsoPendente = false;
+    pulsoEmCurso = false;
+    emitirEventoPulso(motivo == 'F' && iniciou ? 'F' : 'X', agora, duracao, motivo == 'F' ? 't' : motivo);
+}
+
+static void desligarMotor() {
+    analogWrite(ENA, 0);
+    pwmCalculado = 0;
+}
+
+static void pararControle(char motivo) {
+    desligarMotor();
+    if (pulsoPendente) cancelarPulso(motivo, micros());
+    if (!controleAtivo) return;
+    controleAtivo = false;
+    emitirEvento(motivo);
+}
+
+static void iniciarControle() {
+    if (controleAtivo) return;
+    float altura = calcularAltura(analogRead(SENSOR1_PIN));
+    if (!isfinite(altura) || altura < 0.0f) {
+        desligarMotor();
+        emitirEvento('f');
+        return;
+    }
+    resumo = {};
+    alturaFiltrada = alturaFiltradaAnterior = alturaAnteriorVelocidade = altura;
+    velocidade = velocidadeBruta = 0.0f;
+    ultimoControle = ultimoCalculoVelocidade = ultimoPrint = micros();
+    inicioEnsaio = ultimoControle;
+    referenciaOriginal = ALTURA_REFERENCIA;
+    pulsoEmCurso = false;
+    pulsoPendente = HABILITAR_PULSO && referenciaOriginal + AMPLITUDE_PULSO < 3.0f;
+    controleAtivo = true;
+    emitirEvento('s');
+}
+
+static void aplicarComando(const Comando &cmd) {
+    if (cmd.tipo == 's') iniciarControle();
+    else if (cmd.tipo == 'x') {
+        if (pulsoPendente) cancelarPulso('x', micros());
+        else emitirEvento('x');
+    }
+    else if (pulsoPendente) emitirEvento('b');
+    else if (cmd.tipo == 'c') {
+        KP = cmd.a;
+        KD = cmd.b;
+        polo = cmd.c;
+        emitirEvento('c', KP, KD, polo);
+    }
+    else if (cmd.tipo == 'h') {
+        ALTURA_REFERENCIA = cmd.a;
+        emitirEvento('h', ALTURA_REFERENCIA);
+    }
+    else if (cmd.tipo == 'j') {
+        PWM_BASE = cmd.a;
+        emitirEvento('j', PWM_BASE);
+    }
+}
+
+static void atualizarPulso(uint32_t agora) {
+    if (!pulsoPendente) return;
+    uint32_t tempo = agora - inicioEnsaio;
+    if (tempo >= ESPERA_PULSO + DURACAO_PULSO) cancelarPulso('F', agora);
+    else if (tempo >= ESPERA_PULSO) {
+        ALTURA_REFERENCIA = referenciaOriginal + AMPLITUDE_PULSO;
+        if (!pulsoEmCurso) {
+            pulsoEmCurso = true;
+            inicioPulso = agora;
+            emitirEventoPulso('I', agora);
+        }
+    }
+}
+
+// Controle no loop Arduino: mesma regra de tempo do firmware original.
+// Somente a Serial roda em uma tarefa separada.
+void executarControle() {
+    if (controleAtivo && (uint32_t)(micros() - ultimoControle) < INTERVALO_CONTROLE) return;
+    uint8_t parar;
+    if (xQueueReceive(filaParada, &parar, 0) == pdPASS) {
+        xQueueReset(filaComandos);
+        pararControle('p');
+        return;
+    }
+    Comando cmd;
+    if (xQueueReceive(filaComandos, &cmd, 0) == pdPASS) {
+        bool estavaAtivo = controleAtivo;
+        aplicarComando(cmd);
+        if (!estavaAtivo && controleAtivo) return;
+    }
+    if (!controleAtivo) {
+        vTaskDelay(1);
+        return;
+    }
+
+    uint32_t agora = micros();
+    uint32_t dtControle = agora - ultimoControle;
+    ultimoControle = agora;
+    acumular(resumo.controle, dtControle);
+
+    int adcHall = analogRead(SENSOR1_PIN);
+    float alturaAtual = calcularAltura(adcHall);
+    if (!isfinite(alturaAtual) || alturaAtual < 0.0f) {
+        pararControle('f');
+        return;
+    }
+
+    alturaFiltrada = polo * alturaFiltradaAnterior + (1 - polo) * alturaAtual;
+
+    if (agora - ultimoCalculoVelocidade >= INTERVALO_VELOCIDADE) {
+        uint32_t dtUs = agora - ultimoCalculoVelocidade;
+        float dtVelocidade = dtUs / 1000000.0f;
+        velocidadeBruta = (alturaFiltrada - alturaAnteriorVelocidade) / dtVelocidade;
+        velocidade = poloVelocidade * velocidade + (1.0f - poloVelocidade) * velocidadeBruta;
+        alturaAnteriorVelocidade = alturaFiltrada;
+        ultimoCalculoVelocidade = agora;
+        acumular(resumo.derivativo, dtUs);
+    }
+    alturaFiltradaAnterior = alturaFiltrada;
+
+    atualizarPulso(agora);
+    if (alturaFiltrada >= 3.00f) cancelarPulso('l', agora);
+
+    // Mesma lei de controle da versao original.
+    float erro = ALTURA_REFERENCIA - alturaFiltrada;
+    float P = KP * erro;
+    float D = -KD * velocidade;
+    float fatorPartida = constrain(erro / ALTURA_REFERENCIA, 0.0f, 1.0f);
+    float ganhoPartida = max(0.0f, PWM_MAX - (PWM_BASE + KP * ALTURA_REFERENCIA));
+    float compensacao = ganhoPartida * fatorPartida * fatorPartida;
+    float pwmPD = PWM_BASE + P + D + compensacao;
+    pwmCalculado = constrain(pwmPD, (float)PWM_MIN, (float)PWM_MAX);
+    if (alturaFiltrada >= 3.00f) pwmCalculado = 0.0f;
+
+    int pwmAplicado = (int)pwmCalculado;
+    analogWrite(ENA, pwmAplicado);
+
+    if (agora - ultimoPrint >= INTERVALO_PRINT) {
+        ultimoPrint = agora;
+        Log log = {agora, alturaFiltrada, ALTURA_REFERENCIA, erro, velocidade, PWM_BASE, KP, KD, pwmAplicado, adcHall};
+        if (xQueueSend(filaLogs, &log, 0) != pdPASS) resumo.logsPerdidos++;
+    }
+}
+
+bool configurarControle() {
+    setCpuFrequencyMhz(240);
+    analogReadResolution(12);
+    analogSetPinAttenuation(SENSOR1_PIN, ADC_11db);
+    pinMode(SENSOR1_PIN, INPUT);
+    pinMode(MOTOR_IN1, OUTPUT);
+    pinMode(MOTOR_IN2, OUTPUT);
+    pinMode(ENA, OUTPUT);
+    digitalWrite(MOTOR_IN1, HIGH);
+    digitalWrite(MOTOR_IN2, LOW);
+    desligarMotor();
+
+    filaComandos = xQueueCreate(8, sizeof(Comando));
+    filaParada = xQueueCreate(1, sizeof(uint8_t));
+    filaLogs = xQueueCreate(32, sizeof(Log));
+    filaEventos = xQueueCreate(8, sizeof(Evento));
+    return filaComandos && filaParada && filaLogs && filaEventos;
+}

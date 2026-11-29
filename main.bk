@@ -1,4 +1,3 @@
-
 #include <Arduino.h>
 #include "esp32-hal-cpu.h"
 #include "altura.h"
@@ -6,37 +5,53 @@
 #include <stdio.h>
 
 #define SENSOR1_PIN 32
-#define SENSOR2_PIN 33
 
 #define MOTOR_IN1 22
 #define MOTOR_IN2 23
 #define ENA 25
 
-const float ALTURA_REFERENCIA = 2.00f;
-const float PWM_BASE = 180.0f;
-
-float KP = 20.0f;
-float KD = 3.0f;
+float ALTURA_REFERENCIA = 1.5f;
+float PWM_BASE = 169.0f;
+float KP = 30.0f;
+float KD = 1.1f;
+float polo = 0.8;
 
 const float KP_MIN = 0.0f;
 const float KP_MAX = 100.0f;
 const float KD_MIN = 0.0f;
 const float KD_MAX = 20.0f;
 
+const float ALTURA_MIN = 1.0f;
+const float ALTURA_MAX = 3.4f;
+
+const float PWM_BASE_MIN = 0.0f;
+const float PWM_BASE_MAX = 230.0f;
+
 const int PWM_MIN = 0;
-const int PWM_MAX = 220;
+const int PWM_MAX = 240;
 
-const unsigned long INTERVALO_CONTROLE = 10000;
-const unsigned long INTERVALO_PRINT = 50000;
+const unsigned long INTERVALO_CONTROLE = 1000;
+const unsigned long INTERVALO_PRINT = 25000;
 
+float velocidade = 0.0f;
+float alturaAnteriorVelocidade = 0.0f;
+
+unsigned long ultimoCalculoVelocidade = 0;
+const unsigned long INTERVALO_VELOCIDADE = 5000;
+
+float alturaAtual = 0;
 float alturaFiltrada = 0.0f;
-float velocidadeFiltrada = 0.0f;
-float alturaAnterior = 0.0f;
+float alturaFiltradaAnterior = 0.0f;
 float pwmCalculado = 0.0f;
+
+float velocidadeBruta = 0.0f;
+float poloVelocidade = 0.4f;
 
 bool controleAtivo = false;
 bool primeiraLeitura = true;
 bool aguardandoGanhos = false;
+bool aguardandoAltura = false;
+bool aguardandoPWM = false;
 
 unsigned long ultimoControle = 0;
 unsigned long ultimoPrint = 0;
@@ -48,16 +63,19 @@ void desligarMotor() {
 
 void iniciarControle() {
     int sensor1 = analogRead(SENSOR1_PIN);
-    int sensor2 = analogRead(SENSOR2_PIN);
 
-    float media = (sensor1 + sensor2) / 2.0f;
-    alturaFiltrada = calcularAltura(media);
-    alturaAnterior = alturaFiltrada;
-    velocidadeFiltrada = 0.0f;
+    alturaAtual = calcularAltura(sensor1);
 
     primeiraLeitura = false;
     ultimoControle = micros();
     ultimoPrint = millis() * 1000UL;
+
+    alturaFiltrada = alturaAtual;
+    alturaFiltradaAnterior = alturaAtual;
+    alturaAnteriorVelocidade = alturaAtual;
+
+    velocidade = 0.0f;
+    ultimoCalculoVelocidade = micros();
 
     controleAtivo = true;
 
@@ -66,34 +84,73 @@ void iniciarControle() {
 
 void processarComando(String comando) {
     comando.trim();
-    
+
     if (comando.length() == 0) {
         return;
     }
 
-    if (aguardandoGanhos) {
-        float kpNovo;
-        float kdNovo;
+    if (aguardandoGanhos || aguardandoAltura || aguardandoPWM) {
+        float valor1;
+        float valor2;
+        float valor3;
 
-        if (sscanf(comando.c_str(), "%f,%f", &kpNovo, &kdNovo) == 2 &&
-            isfinite(kpNovo) && isfinite(kdNovo)) {
+        if (aguardandoGanhos) {
+            if (sscanf(comando.c_str(), "%f,%f,%f", &valor1, &valor2, &valor3) == 3 &&
+                isfinite(valor1) && isfinite(valor2) && isfinite(valor3)) {
 
-            if (kpNovo >= KP_MIN && kpNovo <= KP_MAX &&
-                kdNovo >= KD_MIN && kdNovo <= KD_MAX) {
+                if (valor1 >= KP_MIN && valor1 <= KP_MAX &&
+                    valor2 >= KD_MIN && valor2 <= KD_MAX &&
+                    valor3 >= 0 && valor3 <= 100) {
 
-                KP = kpNovo;
-                KD = kdNovo;
+                    KP = valor1;
+                    KD = valor2;
+                    polo = valor3;
 
-                Serial.printf("Novos ganhos: KP = %.2f | KD = %.2f\n", KP, KD);
+                    Serial.printf("Novos ganhos: KP = %.2f | KD = %.2f\n  | polo = %.2f\n", KP, KD, polo);
+                } else {
+                    Serial.println("Valores fora dos limites permitidos");
+                }
             } else {
-                Serial.println("Valores fora dos limites permitidos");
+                Serial.println("Formato invalido. Utilize: KP,KD");
             }
-        } else {
-            Serial.println("Formato invalido. Utilize: KP,KD");
+
+            aguardandoGanhos = false;
+            return;
         }
 
-        aguardandoGanhos = false;
-        return;
+        if (aguardandoAltura) {
+            float alturaNova = comando.toFloat();
+
+            if (isfinite(alturaNova) && alturaNova >= ALTURA_MIN &&
+                alturaNova <= ALTURA_MAX) {
+
+                ALTURA_REFERENCIA = alturaNova;
+                Serial.printf("Nova altura de referencia: %.2f cm\n", ALTURA_REFERENCIA);
+            } else {
+                Serial.printf("Altura invalida. Utilize um valor entre %.1f e %.1f cm\n",
+                              ALTURA_MIN, ALTURA_MAX);
+            }
+
+            aguardandoAltura = false;
+            return;
+        }
+
+        if (aguardandoPWM) {
+            float pwmNovo = comando.toFloat();
+
+            if (isfinite(pwmNovo) && pwmNovo >= PWM_BASE_MIN &&
+                pwmNovo <= PWM_BASE_MAX) {
+
+                PWM_BASE = pwmNovo;
+                Serial.printf("Novo PWM base: %.2f\n", PWM_BASE);
+            } else {
+                Serial.printf("PWM invalido. Utilize um valor entre %.0f e %.0f\n",
+                              PWM_BASE_MIN, PWM_BASE_MAX);
+            }
+
+            aguardandoPWM = false;
+            return;
+        }
     }
 
     comando.toLowerCase();
@@ -104,19 +161,29 @@ void processarComando(String comando) {
         } else {
             Serial.println("Controle ja esta ativo");
         }
-    } 
+    }
     else if (comando == "p") {
         controleAtivo = false;
         desligarMotor();
         Serial.println("Controle pausado. PWM desligado");
-    } 
+    }
     else if (comando == "c") {
         aguardandoGanhos = true;
         Serial.println("Digite KP,KD. Exemplo: 30,5");
-    } 
+    }
+    else if (comando == "h") {
+        aguardandoAltura = true;
+        Serial.printf("Digite a nova altura de referencia em cm (%.1f a %.1f):\n",
+                      ALTURA_MIN, ALTURA_MAX);
+    }
+    else if (comando == "j") {
+        aguardandoPWM = true;
+        Serial.printf("Digite o novo PWM base (%.0f a %.0f):\n",
+                      PWM_BASE_MIN, PWM_BASE_MAX);
+    }
     else {
         Serial.println("Comando desconhecido");
-        Serial.println("Comandos: s, p, c");
+        Serial.println("Comandos: s, p, c, h, j");
     }
 }
 
@@ -129,10 +196,8 @@ void setup() {
     analogReadResolution(12);
 
     analogSetPinAttenuation(SENSOR1_PIN, ADC_11db);
-    analogSetPinAttenuation(SENSOR2_PIN, ADC_11db);
 
     pinMode(SENSOR1_PIN, INPUT);
-    pinMode(SENSOR2_PIN, INPUT);
 
     pinMode(MOTOR_IN1, OUTPUT);
     pinMode(MOTOR_IN2, OUTPUT);
@@ -147,6 +212,11 @@ void setup() {
     Serial.println("Envie s para iniciar");
     Serial.println("Envie p para pausar");
     Serial.println("Envie c para configurar KP e KD");
+    Serial.println("Envie h para configurar a altura de referencia");
+    Serial.println("Envie j para configurar o PWM base");
+
+    Serial.printf("Altura: %.2f cm | PWM Base: %.2f\n",
+                  ALTURA_REFERENCIA, PWM_BASE);
     Serial.printf("KP: %.2f | KD: %.2f\n", KP, KD);
 }
 
@@ -164,40 +234,50 @@ void loop() {
 
     if (agora - ultimoControle >= INTERVALO_CONTROLE) {
         float dt = (agora - ultimoControle) / 1000000.0f;
-        ultimoControle = agora;
+        ultimoControle = agora;                 
 
         int sensor1 = analogRead(SENSOR1_PIN);
-        int sensor2 = analogRead(SENSOR2_PIN);
 
-        float media = (sensor1 + sensor2) / 2.0f;
-        float alturaAtual = calcularAltura(media);
+        float alturaAtual = calcularAltura(sensor1);
 
         if (primeiraLeitura) {
             alturaFiltrada = alturaAtual;
-            alturaAnterior = alturaAtual;
+            alturaFiltradaAnterior = alturaAtual;
             primeiraLeitura = false;
         }
 
-        alturaFiltrada += 0.15f * (alturaAtual - alturaFiltrada);
+        alturaFiltrada = (polo*alturaFiltradaAnterior) + (( 1 - polo) * alturaAtual);
 
-        float velocidade = (alturaFiltrada - alturaAnterior) / dt;
+        if (agora - ultimoCalculoVelocidade >= INTERVALO_VELOCIDADE) {
+            float dtVelocidade = (agora - ultimoCalculoVelocidade) / 1000000.0f;
 
-        velocidadeFiltrada += 0.20f * (velocidade - velocidadeFiltrada);
+            velocidadeBruta = (alturaFiltrada - alturaAnteriorVelocidade) / dtVelocidade;
 
-        alturaAnterior = alturaFiltrada;
+            velocidade = poloVelocidade * velocidade + (1.0f - poloVelocidade) * velocidadeBruta;
+
+            alturaAnteriorVelocidade = alturaFiltrada;
+            ultimoCalculoVelocidade = agora;
+        }    
+
+        alturaFiltradaAnterior = alturaFiltrada;
 
         float erro = ALTURA_REFERENCIA - alturaFiltrada;
 
-        pwmCalculado = PWM_BASE + KP * erro - KD * velocidadeFiltrada;
+        float P = KP * erro;
+        float D = -KD * velocidade;
 
-        pwmCalculado = constrain(pwmCalculado, PWM_MIN, PWM_MAX);
+        float fatorPartida = constrain(erro / ALTURA_REFERENCIA, 0.0f, 1.0f);
 
-        if (alturaFiltrada >= 3.45f) {
-            pwmCalculado = 0;
-        }
+        float ganhoPartida = max(0.0f, PWM_MAX - (PWM_BASE + KP * ALTURA_REFERENCIA));
 
-        if (alturaFiltrada <= 1.10f) {
-            pwmCalculado = PWM_MAX;
+        float compensacao = ganhoPartida * fatorPartida * fatorPartida;
+
+        float pwmPD = PWM_BASE + P + D + compensacao;
+
+        pwmCalculado = constrain(pwmPD, (float)PWM_MIN, (float)PWM_MAX);
+
+        if (alturaFiltrada >= 3.00f) {
+            pwmCalculado = 0.0f;
         }
 
         analogWrite(ENA, (int)pwmCalculado);
@@ -206,11 +286,14 @@ void loop() {
             ultimoPrint = agora;
 
             Serial.printf(
-                "Altura: %.3f | Erro: %.3f | Vel: %.3f | PWM: %.0f | KP: %.2f | KD: %.2f\n",
+                "Tempo: %0.3f | Altura Filtrada: %.3f | Ref: %.2f | Erro: %.3f | Vel: %.3f | PWM: %.0f | Base: %.0f | KP: %.2f | KD: %.2f\n",
+                agora / 1000000.0,                
                 alturaFiltrada,
+                ALTURA_REFERENCIA,
                 erro,
-                velocidadeFiltrada,
+                velocidade,
                 pwmCalculado,
+                PWM_BASE,
                 KP,
                 KD
             );

@@ -1,0 +1,96 @@
+#include <Arduino.h>
+#include "comandos.h"
+#include "control.h"
+#include <math.h>
+#include <stdio.h>
+
+static void enviarComando(char tipo, float a = 0, float b = 0, float c = 0) {
+    Comando cmd = {tipo, a, b, c};
+    if (xQueueSend(filaComandos, &cmd, 0) != pdPASS) Serial.println("Fila de comandos cheia; tente novamente");
+}
+
+// Estado da leitura serial: exclusivo da tarefaSerial.
+static char configuracao = 0;
+static char entrada[64];
+static size_t tamanhoEntrada = 0;
+static bool entradaLonga = false;
+static uint32_t ultimoByteSerial = 0;
+const uint32_t TIMEOUT_SERIAL = 50;
+
+static void processarCaractere(char ch) {
+    if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    if (ch == 'p') {
+        uint8_t parar = 1;
+        xQueueOverwrite(filaParada, &parar);
+        configuracao = 0;
+        tamanhoEntrada = 0;
+        entradaLonga = false;
+        return;
+    }
+    if (ch == 'x') {
+        configuracao = 0;
+        tamanhoEntrada = 0;
+        entradaLonga = false;
+        enviarComando('x');
+        return;
+    }
+    if (configuracao) {
+        if (ch != '\n' && ch != '\r' && ch != ';') {
+            ultimoByteSerial = millis();
+            if (tamanhoEntrada < sizeof(entrada) - 1) entrada[tamanhoEntrada++] = ch;
+            else entradaLonga = true;
+            return;
+        }
+        if (!tamanhoEntrada && !entradaLonga) return;
+        entrada[tamanhoEntrada] = '\0';
+        float a = 0, b = 0, c = 0;
+        char sobra;
+        bool valido = false;
+        if (!entradaLonga && configuracao == 'c') {
+            valido = sscanf(entrada, "%f , %f , %f %c", &a, &b, &c, &sobra) == 3 &&
+                isfinite(a) && isfinite(b) && isfinite(c) && a >= 0 && a <= 100 && b >= 0 && b <= 20 && c >= 0 && c < 1;
+        } else if (!entradaLonga && sscanf(entrada, "%f %c", &a, &sobra) == 1 && isfinite(a)) {
+            if (configuracao == 'h') valido = a >= 1.0f && a < 3.0f;
+            if (configuracao == 'j') valido = a >= 0 && a <= 230;
+        }
+        if (valido) enviarComando(configuracao, a, b, c);
+        else Serial.println("Valor ou formato invalido");
+        configuracao = 0;
+        tamanhoEntrada = 0;
+        entradaLonga = false;
+        return;
+    }
+    if (ch == 's') enviarComando('s');
+    else if (ch == 'c' || ch == 'h' || ch == 'j') {
+        configuracao = ch;
+        tamanhoEntrada = 0;
+        entradaLonga = false;
+        if (ch == 'c') Serial.println("Digite KP,KD,Polo. Exemplo: 25,1,0.8");
+        if (ch == 'h') Serial.println("Digite altura de referencia (1.0 a menos de 3.0 cm)");
+        if (ch == 'j') Serial.println("Digite PWM base (0 a 230)");
+    }
+}
+
+void processarComandosSerial() {
+    for (int i = 0; i < 64 && Serial.available(); i++) processarCaractere((char)Serial.read());
+
+    // O terminal pode enviar somente os caracteres, sem CR/LF.
+    // Finaliza apos 50 ms de silencio, sem bloquear o controle.
+    if (configuracao && (tamanhoEntrada || entradaLonga) && !Serial.available() &&
+        (uint32_t)(millis() - ultimoByteSerial) >= TIMEOUT_SERIAL) processarCaractere('\n');
+}
+
+void imprimirAjudaComandos() {
+    Serial.println("s=iniciar, p=parar, c=ganhos, h=altura, j=PWM, x=cancelar pulso");
+}
+
+bool imprimirRespostaComando(const Evento &evento) {
+    switch (evento.tipo) {
+        case 'c': Serial.printf("Novos ganhos: KP = %.2f | KD = %.2f | Polo = %.2f\n", evento.a, evento.b, evento.c); return true;
+        case 'h': Serial.printf("Nova altura de referencia: %.2f cm\n", evento.a); return true;
+        case 'j': Serial.printf("Novo PWM base: %.2f\n", evento.a); return true;
+        case 'x': Serial.println("Nenhum pulso pendente para cancelar"); return true;
+        case 'b': Serial.println("Configuracao bloqueada durante ensaio de pulso"); return true;
+        default: return false;
+    }
+}

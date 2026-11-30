@@ -18,8 +18,8 @@
 
 float ALTURA_REFERENCIA = 1.55f;
 float PWM_BASE = 168.4f;
-float KP = 31.0f;
-float KD = 1.2f;
+float KP = 34.0f;
+float KD = 1.1f;
 static float polo = 0.7f;
 static float poloVelocidade = 0.69314f;
 static float beta = 0.367f;

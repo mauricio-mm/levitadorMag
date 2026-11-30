@@ -10,13 +10,15 @@ struct Estatistica {
     uint64_t soma;
 };
 struct Resumo {
-    Estatistica controle, derivativo;
+    Estatistica controle, derivativo, observador;
     uint32_t notificacoesPerdidas, logsPerdidos, eventosPulsoPerdidos;
 };
 struct Log {
     uint32_t tempo;
     float altura, ref, erro, vel, base, kp, kd;
     int pwm, adc;
+    int modo, lqgValido;
+    float pwmLqg, alturaLqg, perturbacaoLqg, inovacaoLqg;
 };
 struct Comando {
     char tipo;

@@ -2,6 +2,7 @@
 #include "esp32-hal-cpu.h"
 #include "control.h"
 #include "altura.h"
+#include "lqg.h"
 #include <math.h>
 #include <freertos/task.h>
 
@@ -40,6 +41,16 @@ static float pwmCalculado = 0;
 static uint32_t ultimoControle = 0, ultimoCalculoVelocidade = 0;
 static uint32_t ultimoPrint = 0, inicioEnsaio = 0, inicioPulso = 0;
 
+// m0: PD original. m1: PD + observador em sombra. Nenhum caminho LQG->PWM.
+static int modoLqg = 0;
+static bool lqgPronto = false;
+static uint32_t nEq = 0;
+static float mediaH = 0, m2H = 0, mediaPWM = 0;
+static LqgLeitura leituraLqg = {};
+static void reiniciarSombra() {
+    lqgPronto = false; nEq = 0; mediaH = m2H = mediaPWM = 0;
+    leituraLqg = {NAN,NAN,NAN,NAN,false};
+}
 static Resumo resumo = {};
 QueueHandle_t filaComandos = NULL, filaParada = NULL;
 QueueHandle_t filaLogs = NULL, filaEventos = NULL;
@@ -100,6 +111,7 @@ static void pararControle(char motivo) {
 static void iniciarControle() {
     if (controleAtivo) return;
     resumo = {};
+    reiniciarSombra();
     int adcHall = analogRead(SENSOR1_PIN);
     float altura = calcularAlturaControle(adcHall);
     float alturaSeguranca = calcularAltura(adcHall);
@@ -122,10 +134,18 @@ static void iniciarControle() {
     pulsoPendente = HABILITAR_PULSO && referenciaOriginal + AMPLITUDE_PULSO < 3.0f;
     controleAtivo = true;
     emitirEvento('s', beta, poloVelocidade, INTERVALO_VELOCIDADE / 1000.0f);
+    emitirEvento('M', modoLqg);
 }
 
 static void aplicarComando(const Comando &cmd) {
     if (cmd.tipo == 's') iniciarControle();
+    else if (cmd.tipo == 'm') {
+        if (controleAtivo) { emitirEvento('q'); return; }
+        if (cmd.a != 0 && cmd.a != 1) return;
+        modoLqg = (int)cmd.a;
+        reiniciarSombra();
+        emitirEvento('M', modoLqg);
+    }
     else if (cmd.tipo == 'x') {
         if (pulsoPendente) cancelarPulso('x', micros());
         else emitirEvento('x');
@@ -145,6 +165,7 @@ static void aplicarComando(const Comando &cmd) {
         }
     }
     else if (pulsoPendente) emitirEvento('b');
+    else if (modoLqg && controleAtivo && (cmd.tipo == 'c' || cmd.tipo == 'h' || cmd.tipo == 'j')) emitirEvento('q');
     else if (cmd.tipo == 'c') {
         KP = cmd.a;
         KD = cmd.b;
@@ -177,6 +198,43 @@ static void atualizarPulso(uint32_t agora) {
 
 // Controle no loop Arduino: mesma regra de tempo do firmware original.
 // Somente a Serial roda em uma tarefa separada.
+static void atualizarSombra(uint32_t agora, uint32_t dt, int pwmReal) {
+    if (!modoLqg) return;
+    uint32_t inicio = micros();
+    if (dt > 1500) reiniciarSombra();
+    else if (!lqgPronto) {
+        // Aprende equilibrio local sob PD, antes ou depois do pulso, nunca durante.
+        if (agora-inicioEnsaio >= 3000000UL && !pulsoEmCurso && fabsf(ALTURA_REFERENCIA-referenciaOriginal)<0.0001f) {
+            ++nEq;
+            float delta = alturaFiltrada-mediaH;
+            mediaH += delta/nEq;
+            m2H += delta*(alturaFiltrada-mediaH);
+            mediaPWM += (pwmReal-mediaPWM)/nEq;
+            if (nEq >= 1000) {
+                if (fabsf(mediaH-referenciaOriginal)<=0.30f && sqrtf(m2H/(nEq-1))<=0.15f && mediaPWM>=130 && mediaPWM<=210) {
+                    lqgReset(mediaH,mediaPWM,referenciaOriginal);
+                    lqgPronto = true;
+                    emitirEvento('E',mediaH,mediaPWM,referenciaOriginal);
+                } else reiniciarSombra();
+            }
+        } else reiniciarSombra();
+    }
+    if (lqgPronto) {
+        leituraLqg = lqgPasso(alturaFiltrada,ALTURA_REFERENCIA,pwmReal);
+        if (!leituraLqg.valido) reiniciarSombra();
+    }
+    acumular(resumo.observador,micros()-inicio);
+}
+
+static void preencherSombra(Log &log) {
+    log.modo = modoLqg;
+    log.lqgValido = lqgPronto && leituraLqg.valido;
+    log.pwmLqg = leituraLqg.pwm;
+    log.alturaLqg = leituraLqg.altura;
+    log.perturbacaoLqg = leituraLqg.perturbacao;
+    log.inovacaoLqg = leituraLqg.inovacao;
+}
+
 void executarControle() {
     if (controleAtivo && (uint32_t)(micros() - ultimoControle) < INTERVALO_CONTROLE) return;
     uint8_t parar;
@@ -226,6 +284,8 @@ void executarControle() {
     if (alturaSeguranca >= 3.00f) {
         desligarMotor();
         Log log = {agora, alturaFiltrada, ALTURA_REFERENCIA, ALTURA_REFERENCIA - alturaFiltrada, velocidade, PWM_BASE, KP, KD, 0, adcHall};
+        reiniciarSombra();
+        preencherSombra(log);
         if (xQueueSend(filaLogs, &log, 0) != pdPASS) resumo.logsPerdidos++;
         xQueueReset(filaComandos);
         pararControle('l');
@@ -249,10 +309,12 @@ void executarControle() {
 
     int pwmAplicado = (int)pwmCalculado;
     analogWrite(ENA, pwmAplicado);
+    if (modoLqg) atualizarSombra(agora, dtControle, pwmAplicado);
 
     if (agora - ultimoPrint >= INTERVALO_PRINT) {
         ultimoPrint = agora;
         Log log = {agora, alturaFiltrada, ALTURA_REFERENCIA, erro, velocidade, PWM_BASE, KP, KD, pwmAplicado, adcHall};
+        preencherSombra(log);
         if (xQueueSend(filaLogs, &log, 0) != pdPASS) resumo.logsPerdidos++;
     }
 }

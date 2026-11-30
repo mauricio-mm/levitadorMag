@@ -29,7 +29,10 @@ static void imprimirEvento(const Evento &evento) {
         case 'M':
             Serial.printf("[MODO] %.0f (0=PD, 1=PD + LQG sombra)\n",evento.a);
             if (evento.a == 1) Serial.println("Tempo_us,ADC,Altura_cm,Ref_cm,Vel_cm_s,PWM,PWM_LQG,Altura_LQG,Perturbacao_LQG,Inovacao_LQG,LQG_valido");
-            else Serial.println("Tempo_us,ADC,Altura_cm,Ref_cm,Vel_cm_s,PWM");
+            else if (evento.b > 0.0f) {
+                Serial.printf("[CONFIG I] KI: %.3f | Limite: +/-5 PWM\n", evento.b);
+                Serial.println("Tempo_us,ADC,Altura_cm,Ref_cm,Vel_cm_s,PWM,PWM_I,I_ativo");
+            } else Serial.println("Tempo_us,ADC,Altura_cm,Ref_cm,Vel_cm_s,PWM");
             break;
         case 'E':
             Serial.printf("[LQG EQUILIBRIO] Hall: %.5f cm | PWM: %.4f | Ref: %.4f cm\n",evento.a,evento.b,evento.c);
@@ -56,6 +59,10 @@ static void imprimirEvento(const Evento &evento) {
 static void imprimirLogCSV(const Log &log) {
     if (log.modo == 1) {
         Serial.printf("%lu,%d,%.4f,%.4f,%.4f,%d,%.2f,%.4f,%.4f,%.4f,%d\n", (unsigned long)log.tempo,log.adc,log.altura,log.ref,log.vel,log.pwm,log.pwmLqg,log.alturaLqg,log.perturbacaoLqg,log.inovacaoLqg,log.lqgValido);
+        return;
+    }
+    if (log.integralHabilitada) {
+        Serial.printf("%lu,%d,%.4f,%.4f,%.4f,%d,%.4f,%d\n", (unsigned long)log.tempo, log.adc, log.altura, log.ref, log.vel, log.pwm, log.pwmI, (int)log.integralAtiva);
         return;
     }
     Serial.printf("%lu,%d,%.4f,%.4f,%.4f,%d\n",

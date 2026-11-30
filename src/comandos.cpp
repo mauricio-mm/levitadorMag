@@ -54,6 +54,7 @@ static void processarCaractere(char ch) {
             if (configuracao == 'j') valido = a >= 0 && a <= 230;
             if (configuracao == 'v') valido = a == 1 || a == 2 || a == 3 || a == 5;
             if (configuracao == 'm') valido = a == 0 || a == 1;
+            if (configuracao == 'k') valido = a >= 0.0f && a <= 5.0f;
             if (configuracao == 'b') valido = a >= 0.3f && a <= 1.0f;
         }
         if (valido) enviarComando(configuracao, a, b, c);
@@ -64,7 +65,7 @@ static void processarCaractere(char ch) {
         return;
     }
     if (ch == 's') enviarComando('s');
-    else if (ch == 'c' || ch == 'h' || ch == 'j' || ch == 'v' || ch == 'b' || ch == 'm') {
+    else if (ch == 'c' || ch == 'h' || ch == 'j' || ch == 'v' || ch == 'b' || ch == 'm' || ch == 'k') {
         configuracao = ch;
         tamanhoEntrada = 0;
         entradaLonga = false;
@@ -73,6 +74,7 @@ static void processarCaractere(char ch) {
         if (ch == 'j') Serial.println("Digite PWM base (0 a 230)");
         if (ch == 'v') Serial.println("Com controle pausado, digite periodo do derivativo em ms (1, 2, 3 ou 5)");
         if (ch == 'm') Serial.println("Com controle pausado: 0=PD, 1=PD + LQG sombra");
+        if (ch == 'k') Serial.println("Com controle pausado, digite KI (0 a 5; 0=PD original)");
         if (ch == 'b') Serial.println("Com controle pausado, digite beta (0.3 a 1.0; 1=original, 0.367=2DOF)");
     }
 }
@@ -87,7 +89,7 @@ void processarComandosSerial() {
 }
 
 void imprimirAjudaComandos() {
-    Serial.println("s=iniciar, p=parar, c=ganhos, h=altura, j=PWM, x=cancelar pulso, v=periodo D, b=beta, m=modo (0/1)");
+    Serial.println("s=iniciar, p=parar, c=ganhos, h=altura, j=PWM, x=cancelar pulso, v=periodo D, b=beta, m=modo (0/1), k=KI");
 }
 
 bool imprimirRespostaComando(const Evento &evento) {
@@ -97,6 +99,7 @@ bool imprimirRespostaComando(const Evento &evento) {
         case 'j': Serial.printf("Novo PWM base: %.2f\n", evento.a); return true;
         case 'x': Serial.println("Nenhum pulso pendente para cancelar"); return true;
         case 'V': Serial.printf("Derivativo: periodo %.0f ms | Polo = %.5f\n", evento.a, evento.b); return true;
+        case 'K': Serial.printf("KI = %.3f (0=PD original)\n", evento.a); return true;
         case 'B': Serial.printf("Beta = %.3f\n", evento.a); return true;
         case 'q': Serial.println("Pause com p antes de alterar a configuracao"); return true;
         case 'b': Serial.println("Configuracao bloqueada durante ensaio de pulso"); return true;

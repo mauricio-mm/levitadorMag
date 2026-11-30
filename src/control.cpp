@@ -3,6 +3,10 @@
 #include "control.h"
 #include "altura.h"
 #include "lqg.h"
+#include "integrador.h"
+#include "derivador.h"
+#include "compensador.h"
+#include "filtros.h"
 #include <math.h>
 #include <freertos/task.h>
 
@@ -13,11 +17,15 @@
 
 float ALTURA_REFERENCIA = 1.55f;
 float PWM_BASE = 169.0f;
-float KP = 29.0f;
-float KD = 1.2f;
+float KP = 30.0f;
+float KD = 1.0f;
 static float polo = 0.7f;
 static float poloVelocidade = 0.69314f;
 static float beta = 0.367f;
+static float KI = 3.0f; // k=0 preserva o PD original
+
+static IntegralLenta integral;
+static Derivador derivador;
 
 const int PWM_MIN = 0;
 const int PWM_MAX = 240;
@@ -36,9 +44,8 @@ static bool controleAtivo = false;
 static bool pulsoPendente = false, pulsoEmCurso = false;
 static float referenciaOriginal = 0;
 static float alturaFiltrada = 0, alturaFiltradaAnterior = 0;
-static float velocidade = 0, velocidadeBruta = 0, alturaAnteriorVelocidade = 0;
 static float pwmCalculado = 0;
-static uint32_t ultimoControle = 0, ultimoCalculoVelocidade = 0;
+static uint32_t ultimoControle = 0;
 static uint32_t ultimoPrint = 0, inicioEnsaio = 0, inicioPulso = 0;
 
 // m0: PD original. m1: PD + observador em sombra. Nenhum caminho LQG->PWM.
@@ -102,6 +109,7 @@ static void desligarMotor() {
 
 static void pararControle(char motivo) {
     desligarMotor();
+    integral.reset();
     if (pulsoPendente) cancelarPulso(motivo, micros());
     if (!controleAtivo) return;
     controleAtivo = false;
@@ -111,6 +119,7 @@ static void pararControle(char motivo) {
 static void iniciarControle() {
     if (controleAtivo) return;
     resumo = {};
+    integral.reset();
     reiniciarSombra();
     int adcHall = analogRead(SENSOR1_PIN);
     float altura = calcularAlturaControle(adcHall);
@@ -125,16 +134,16 @@ static void iniciarControle() {
         emitirEvento('l');
         return;
     }
-    alturaFiltrada = alturaFiltradaAnterior = alturaAnteriorVelocidade = altura;
-    velocidade = velocidadeBruta = 0.0f;
-    ultimoControle = ultimoCalculoVelocidade = ultimoPrint = micros();
+    alturaFiltrada = alturaFiltradaAnterior = altura;
+    ultimoControle = ultimoPrint = micros();
+    derivador.reset(altura, ultimoControle);
     inicioEnsaio = ultimoControle;
     referenciaOriginal = ALTURA_REFERENCIA;
     pulsoEmCurso = false;
     pulsoPendente = HABILITAR_PULSO && referenciaOriginal + AMPLITUDE_PULSO < 3.0f;
     controleAtivo = true;
     emitirEvento('s', beta, poloVelocidade, INTERVALO_VELOCIDADE / 1000.0f);
-    emitirEvento('M', modoLqg);
+    emitirEvento('M', modoLqg, KI);
 }
 
 static void aplicarComando(const Comando &cmd) {
@@ -144,11 +153,19 @@ static void aplicarComando(const Comando &cmd) {
         if (cmd.a != 0 && cmd.a != 1) return;
         modoLqg = (int)cmd.a;
         reiniciarSombra();
-        emitirEvento('M', modoLqg);
+        integral.reset();
+        emitirEvento('M', modoLqg, KI);
     }
     else if (cmd.tipo == 'x') {
         if (pulsoPendente) cancelarPulso('x', micros());
         else emitirEvento('x');
+    }
+    else if (cmd.tipo == 'k') {
+        if (controleAtivo) { emitirEvento('q'); return; }
+        if (!isfinite(cmd.a) || cmd.a < 0.0f || cmd.a > 5.0f) return;
+        KI = cmd.a;
+        integral.reset();
+        emitirEvento('K', KI);
     }
     else if (cmd.tipo == 'v' || cmd.tipo == 'b') {
         // Alterar a estrutura do controlador somente com PWM desligado.
@@ -156,7 +173,7 @@ static void aplicarComando(const Comando &cmd) {
         if (cmd.tipo == 'v') {
             if (cmd.a != 1 && cmd.a != 2 && cmd.a != 3 && cmd.a != 5) return;
             INTERVALO_VELOCIDADE = (uint32_t)(cmd.a * 1000.0f);
-            poloVelocidade = powf(0.4f, cmd.a / 5.0f);
+            poloVelocidade = calcularPoloVelocidade(cmd.a);
             emitirEvento('V', cmd.a, poloVelocidade);
         } else {
             if (!isfinite(cmd.a) || cmd.a < 0.3f || cmd.a > 1.0f) return;
@@ -167,16 +184,19 @@ static void aplicarComando(const Comando &cmd) {
     else if (pulsoPendente) emitirEvento('b');
     else if (modoLqg && controleAtivo && (cmd.tipo == 'c' || cmd.tipo == 'h' || cmd.tipo == 'j')) emitirEvento('q');
     else if (cmd.tipo == 'c') {
+        integral.reset();
         KP = cmd.a;
         KD = cmd.b;
         polo = cmd.c;
         emitirEvento('c', KP, KD, polo);
     }
     else if (cmd.tipo == 'h') {
+        integral.reset();
         ALTURA_REFERENCIA = cmd.a;
         emitirEvento('h', ALTURA_REFERENCIA);
     }
     else if (cmd.tipo == 'j') {
+        integral.reset();
         PWM_BASE = cmd.a;
         emitirEvento('j', PWM_BASE);
     }
@@ -267,17 +287,10 @@ void executarControle() {
         return;
     }
 
-    alturaFiltrada = polo * alturaFiltradaAnterior + (1 - polo) * alturaAtual;
-
-    if (agora - ultimoCalculoVelocidade >= INTERVALO_VELOCIDADE) {
-        uint32_t dtUs = agora - ultimoCalculoVelocidade;
-        float dtVelocidade = dtUs / 1000000.0f;
-        velocidadeBruta = (alturaFiltrada - alturaAnteriorVelocidade) / dtVelocidade;
-        velocidade = poloVelocidade * velocidade + (1.0f - poloVelocidade) * velocidadeBruta;
-        alturaAnteriorVelocidade = alturaFiltrada;
-        ultimoCalculoVelocidade = agora;
-        acumular(resumo.derivativo, dtUs);
-    }
+    alturaFiltrada = filtrarSensor(alturaAtual, alturaFiltradaAnterior, polo);
+    uint32_t dtDerivativo = derivador.atualizar(alturaFiltrada, agora, INTERVALO_VELOCIDADE, poloVelocidade);
+    if (dtDerivativo) acumular(resumo.derivativo, dtDerivativo);
+    float velocidade = derivador.velocidade;
     alturaFiltradaAnterior = alturaFiltrada;
 
     // Protecao independente da escala do PD; exige novo comando s.
@@ -285,7 +298,9 @@ void executarControle() {
         desligarMotor();
         Log log = {agora, alturaFiltrada, ALTURA_REFERENCIA, ALTURA_REFERENCIA - alturaFiltrada, velocidade, PWM_BASE, KP, KD, 0, adcHall};
         reiniciarSombra();
+        integral.reset();
         preencherSombra(log);
+        log.integralHabilitada = KI > 0.0f && modoLqg == 0;
         if (xQueueSend(filaLogs, &log, 0) != pdPASS) resumo.logsPerdidos++;
         xQueueReset(filaComandos);
         pararControle('l');
@@ -296,15 +311,16 @@ void executarControle() {
 
     // PD 2DOF em torno da referencia inicial: beta atua apenas na variacao de r.
     // Com beta=1, a lei original e preservada, inclusive a partida.
-    float referenciaEfetiva = beta == 1.0f ? ALTURA_REFERENCIA : referenciaOriginal + beta * (ALTURA_REFERENCIA - referenciaOriginal);
+    float referenciaEfetiva = calcularReferenciaEfetiva(ALTURA_REFERENCIA, referenciaOriginal, beta);
     float erro = ALTURA_REFERENCIA - alturaFiltrada; // erro de rastreamento para log
     float erroControle = referenciaEfetiva - alturaFiltrada;
     float P = KP * erroControle;
-    float D = -KD * velocidade;
-    float fatorPartida = constrain(erroControle / referenciaEfetiva, 0.0f, 1.0f);
-    float ganhoPartida = max(0.0f, PWM_MAX - (PWM_BASE + KP * referenciaEfetiva));
-    float compensacao = ganhoPartida * fatorPartida * fatorPartida;
+    float D = derivador.calcular(KD);
+    float compensacao = calcularCompensacaoPartida(erroControle, referenciaEfetiva, PWM_BASE, KP, PWM_MAX);
     float pwmPD = PWM_BASE + P + D + compensacao;
+    // Caminho original intacto quando KI=0 ou LQG em sombra.
+    if (KI > 0.0f && modoLqg == 0)
+        pwmPD += integral.passo(erro, KI, pwmPD, dtControle, true, pulsoEmCurso, PWM_MIN, PWM_MAX);
     pwmCalculado = constrain(pwmPD, (float)PWM_MIN, (float)PWM_MAX);
 
     int pwmAplicado = (int)pwmCalculado;
@@ -315,6 +331,9 @@ void executarControle() {
         ultimoPrint = agora;
         Log log = {agora, alturaFiltrada, ALTURA_REFERENCIA, erro, velocidade, PWM_BASE, KP, KD, pwmAplicado, adcHall};
         preencherSombra(log);
+        log.integralHabilitada = KI > 0.0f && modoLqg == 0;
+        log.pwmI = integral.valor;
+        log.integralAtiva = integral.ativo && !pulsoEmCurso;
         if (xQueueSend(filaLogs, &log, 0) != pdPASS) resumo.logsPerdidos++;
     }
 }

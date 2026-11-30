@@ -19,6 +19,8 @@ struct Log {
     int pwm, adc;
     int modo, lqgValido;
     float pwmLqg, alturaLqg, perturbacaoLqg, inovacaoLqg;
+    float pwmI;
+    bool integralHabilitada, integralAtiva;
 };
 struct Comando {
     char tipo;

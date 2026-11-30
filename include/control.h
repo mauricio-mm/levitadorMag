@@ -11,7 +11,7 @@ struct Estatistica {
 };
 struct Resumo {
     Estatistica controle, derivativo, observador;
-    uint32_t notificacoesPerdidas, logsPerdidos, eventosPulsoPerdidos;
+    uint32_t notificacoesPerdidas, logsPerdidos, eventosIdentPerdidos;
 };
 struct Log {
     uint32_t tempo;
@@ -30,7 +30,7 @@ struct Evento {
     char tipo;
     float a, b, c;
     Resumo resumo;
-    uint32_t tempo, tempoEnsaio, duracaoPulso;
+    uint32_t tempo, tempoEnsaio, duracaoIdent;
     char motivo;
 };
 
@@ -40,7 +40,6 @@ extern QueueHandle_t filaComandos, filaParada, filaLogs, filaEventos;
 // Parametros do controle: ler no setup, antes de iniciar a tarefa Serial.
 // Durante a execucao, alterar exclusivamente via filaComandos.
 extern float ALTURA_REFERENCIA, PWM_BASE, KP, KD;
-extern const bool HABILITAR_PULSO;
 
 bool configurarControle();
 void executarControle();

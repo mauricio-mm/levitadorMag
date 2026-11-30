@@ -16,8 +16,8 @@ void setup() {
     Serial.println("Tempo_us,ADC,Altura_cm,Ref_cm,Vel_cm_s,PWM");
     Serial.print("Levitador Hall pronto (controle no loop, Serial em tarefa). ");
     imprimirAjudaComandos();
-    Serial.printf("Pulso automatico: %s | Ref: %.2f cm | Base: %.0f | KP: %.2f | KD: %.2f\n",
-        HABILITAR_PULSO ? "ATIVO" : "DESABILITADO", ALTURA_REFERENCIA, PWM_BASE, KP, KD);
+    Serial.printf("Identificacao manual (g; padrao i1) | Ref: %.2f cm | Base: %.0f | KP: %.2f | KD: %.2f\n",
+        ALTURA_REFERENCIA, PWM_BASE, KP, KD);
     if (!iniciarTarefaSerial()) falhaInicializacao("Falha ao criar tarefa serial");
 }
 

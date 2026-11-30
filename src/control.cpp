@@ -7,6 +7,7 @@
 #include "derivador.h"
 #include "compensador.h"
 #include "filtros.h"
+#include "identificacao.h"
 #include <math.h>
 #include <freertos/task.h>
 
@@ -16,9 +17,9 @@
 #define ENA 25
 
 float ALTURA_REFERENCIA = 1.55f;
-float PWM_BASE = 169.0f;
-float KP = 30.0f;
-float KD = 1.0f;
+float PWM_BASE = 168.4f;
+float KP = 31.0f;
+float KD = 1.2f;
 static float polo = 0.7f;
 static float poloVelocidade = 0.69314f;
 static float beta = 0.367f;
@@ -33,20 +34,14 @@ const uint32_t INTERVALO_CONTROLE = 1000;
 static uint32_t INTERVALO_VELOCIDADE = 2000;
 const uint32_t INTERVALO_PRINT = 10000;
 
-// Primeiro valide a levitacao sem pulso. Depois altere para true.
-const bool HABILITAR_PULSO = true;
-const uint32_t ESPERA_PULSO = 10000000UL;
-const uint32_t DURACAO_PULSO = 2000000UL;
-const float AMPLITUDE_PULSO = 0.1f;
-
 // Estado do controle: acessado exclusivamente pelo loop Arduino (apos setup).
 static bool controleAtivo = false;
-static bool pulsoPendente = false, pulsoEmCurso = false;
+static Identificacao identificacao;
 static float referenciaOriginal = 0;
 static float alturaFiltrada = 0, alturaFiltradaAnterior = 0;
 static float pwmCalculado = 0;
 static uint32_t ultimoControle = 0;
-static uint32_t ultimoPrint = 0, inicioEnsaio = 0, inicioPulso = 0;
+static uint32_t ultimoPrint = 0, inicioEnsaio = 0;
 
 // m0: PD original. m1: PD + observador em sombra. Nenhum caminho LQG->PWM.
 static int modoLqg = 0;
@@ -77,29 +72,28 @@ static void emitirEvento(char tipo, float a = 0, float b = 0, float c = 0) {
     evento.b = b;
     evento.c = c;
     if (tipo == 'p' || tipo == 'f' || tipo == 'l') evento.resumo = resumo;
-    xQueueSend(filaEventos, &evento, 0);
+    if (xQueueSend(filaEventos, &evento, 0) != pdPASS && (tipo == 'C' || tipo == 'U' || tipo == 'N')) resumo.eventosIdentPerdidos++;
 }
 
-// Registra a transicao da referencia, sem escrever na Serial.
-static void emitirEventoPulso(char tipo, uint32_t agora, uint32_t duracao = 0, char motivo = 0) {
+// Encaminha eventos do modulo para a tarefa Serial, com o relogio do CSV.
+static void emitirIdent(const EventoIdentificacao &e) {
     Evento evento = {};
-    evento.tipo = tipo;
-    evento.a = ALTURA_REFERENCIA;
-    evento.tempo = agora;
-    evento.tempoEnsaio = agora - inicioEnsaio;
-    evento.duracaoPulso = duracao;
-    evento.motivo = motivo;
-    if (xQueueSend(filaEventos, &evento, 0) != pdPASS) resumo.eventosPulsoPerdidos++;
+    evento.tipo = e.tipo; evento.motivo = e.motivo;
+    evento.a = e.referencia; evento.b = e.etapa; evento.c = e.modo;
+    evento.tempo = e.tempo; evento.tempoEnsaio = e.tempo - inicioEnsaio;
+    evento.duracaoIdent = e.duracao;
+    if (xQueueSend(filaEventos, &evento, 0) != pdPASS) resumo.eventosIdentPerdidos++;
 }
 
-static void cancelarPulso(char motivo, uint32_t agora) {
-    if (!pulsoPendente) return;
-    bool iniciou = pulsoEmCurso;
-    uint32_t duracao = iniciou ? agora - inicioPulso : 0;
-    ALTURA_REFERENCIA = referenciaOriginal;
-    pulsoPendente = false;
-    pulsoEmCurso = false;
-    emitirEventoPulso(motivo == 'F' && iniciou ? 'F' : 'X', agora, duracao, motivo == 'F' ? 't' : motivo);
+static void iniciarIdent() {
+    // Use h com controle pausado, para definir um novo ponto de equilibrio.
+    if (!controleAtivo || modoLqg || identificacao.ativa() || !identificacao.modo() ||
+        fabsf(ALTURA_REFERENCIA-referenciaOriginal)>0.0001f ||
+        ALTURA_REFERENCIA<1.45f || ALTURA_REFERENCIA>1.65f) { emitirEvento('G'); return; }
+    emitirEvento('C', KP, KD, polo);
+    emitirEvento('U', PWM_BASE, beta, poloVelocidade);
+    emitirEvento('N', KI, integral.valor, INTERVALO_VELOCIDADE/1000.0f);
+    identificacao.iniciar(micros(), ALTURA_REFERENCIA, emitirIdent);
 }
 
 static void desligarMotor() {
@@ -110,7 +104,7 @@ static void desligarMotor() {
 static void pararControle(char motivo) {
     desligarMotor();
     integral.reset();
-    if (pulsoPendente) cancelarPulso(motivo, micros());
+    identificacao.cancelar(motivo, micros(), ALTURA_REFERENCIA, emitirIdent);
     if (!controleAtivo) return;
     controleAtivo = false;
     emitirEvento(motivo);
@@ -139,15 +133,20 @@ static void iniciarControle() {
     derivador.reset(altura, ultimoControle);
     inicioEnsaio = ultimoControle;
     referenciaOriginal = ALTURA_REFERENCIA;
-    pulsoEmCurso = false;
-    pulsoPendente = HABILITAR_PULSO && referenciaOriginal + AMPLITUDE_PULSO < 3.0f;
     controleAtivo = true;
     emitirEvento('s', beta, poloVelocidade, INTERVALO_VELOCIDADE / 1000.0f);
     emitirEvento('M', modoLqg, KI);
+    emitirEvento('J', identificacao.modo());
 }
 
 static void aplicarComando(const Comando &cmd) {
     if (cmd.tipo == 's') iniciarControle();
+    else if (cmd.tipo == 'g') iniciarIdent();
+    else if (cmd.tipo == 'i') {
+        if (!isfinite(cmd.a) || cmd.a < 0 || cmd.a > 6 || cmd.a != (int)cmd.a) return;
+        if (identificacao.selecionar((int)cmd.a)) emitirEvento('J', identificacao.modo());
+        else emitirEvento('b');
+    }
     else if (cmd.tipo == 'm') {
         if (controleAtivo) { emitirEvento('q'); return; }
         if (cmd.a != 0 && cmd.a != 1) return;
@@ -157,7 +156,7 @@ static void aplicarComando(const Comando &cmd) {
         emitirEvento('M', modoLqg, KI);
     }
     else if (cmd.tipo == 'x') {
-        if (pulsoPendente) cancelarPulso('x', micros());
+        if (identificacao.ativa()) identificacao.cancelar('x', micros(), ALTURA_REFERENCIA, emitirIdent);
         else emitirEvento('x');
     }
     else if (cmd.tipo == 'k') {
@@ -181,7 +180,7 @@ static void aplicarComando(const Comando &cmd) {
             emitirEvento('B', beta);
         }
     }
-    else if (pulsoPendente) emitirEvento('b');
+    else if (identificacao.ativa()) emitirEvento('b');
     else if (modoLqg && controleAtivo && (cmd.tipo == 'c' || cmd.tipo == 'h' || cmd.tipo == 'j')) emitirEvento('q');
     else if (cmd.tipo == 'c') {
         integral.reset();
@@ -202,20 +201,6 @@ static void aplicarComando(const Comando &cmd) {
     }
 }
 
-static void atualizarPulso(uint32_t agora) {
-    if (!pulsoPendente) return;
-    uint32_t tempo = agora - inicioEnsaio;
-    if (tempo >= ESPERA_PULSO + DURACAO_PULSO) cancelarPulso('F', agora);
-    else if (tempo >= ESPERA_PULSO) {
-        ALTURA_REFERENCIA = referenciaOriginal + AMPLITUDE_PULSO;
-        if (!pulsoEmCurso) {
-            pulsoEmCurso = true;
-            inicioPulso = agora;
-            emitirEventoPulso('I', agora);
-        }
-    }
-}
-
 // Controle no loop Arduino: mesma regra de tempo do firmware original.
 // Somente a Serial roda em uma tarefa separada.
 static void atualizarSombra(uint32_t agora, uint32_t dt, int pwmReal) {
@@ -223,8 +208,8 @@ static void atualizarSombra(uint32_t agora, uint32_t dt, int pwmReal) {
     uint32_t inicio = micros();
     if (dt > 1500) reiniciarSombra();
     else if (!lqgPronto) {
-        // Aprende equilibrio local sob PD, antes ou depois do pulso, nunca durante.
-        if (agora-inicioEnsaio >= 3000000UL && !pulsoEmCurso && fabsf(ALTURA_REFERENCIA-referenciaOriginal)<0.0001f) {
+        // Aprende equilibrio local sob PD, antes ou depois da identificacao, nunca durante.
+        if (agora-inicioEnsaio >= 3000000UL && !identificacao.ativa() && fabsf(ALTURA_REFERENCIA-referenciaOriginal)<0.0001f) {
             ++nEq;
             float delta = alturaFiltrada-mediaH;
             mediaH += delta/nEq;
@@ -307,7 +292,7 @@ void executarControle() {
         return;
     }
 
-    atualizarPulso(agora);
+    identificacao.atualizar(agora, dtControle, alturaFiltrada, pwmCalculado, PWM_MIN, PWM_MAX, ALTURA_REFERENCIA, emitirIdent);
 
     // PD 2DOF em torno da referencia inicial: beta atua apenas na variacao de r.
     // Com beta=1, a lei original e preservada, inclusive a partida.
@@ -320,7 +305,7 @@ void executarControle() {
     float pwmPD = PWM_BASE + P + D + compensacao;
     // Caminho original intacto quando KI=0 ou LQG em sombra.
     if (KI > 0.0f && modoLqg == 0)
-        pwmPD += integral.passo(erro, KI, pwmPD, dtControle, true, pulsoEmCurso, PWM_MIN, PWM_MAX);
+        pwmPD += integral.passo(erro, KI, pwmPD, dtControle, true, false, PWM_MIN, PWM_MAX);
     pwmCalculado = constrain(pwmPD, (float)PWM_MIN, (float)PWM_MAX);
 
     int pwmAplicado = (int)pwmCalculado;
@@ -333,7 +318,7 @@ void executarControle() {
         preencherSombra(log);
         log.integralHabilitada = KI > 0.0f && modoLqg == 0;
         log.pwmI = integral.valor;
-        log.integralAtiva = integral.ativo && !pulsoEmCurso;
+        log.integralAtiva = integral.ativo;
         if (xQueueSend(filaLogs, &log, 0) != pdPASS) resumo.logsPerdidos++;
     }
 }

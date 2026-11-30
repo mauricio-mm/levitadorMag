@@ -24,7 +24,7 @@ static void imprimirEvento(const Evento &evento) {
             imprimirEstatistica("Observador_execucao", evento.resumo.observador);
             Serial.printf("Disparos descartados: N/A (sem timer) | Logs descartados: %lu\n",
                 (unsigned long)evento.resumo.logsPerdidos);
-            Serial.printf("Eventos de pulso descartados: %lu\n", (unsigned long)evento.resumo.eventosPulsoPerdidos);
+            Serial.printf("Eventos de identificacao descartados: %lu\n", (unsigned long)evento.resumo.eventosIdentPerdidos);
             break;
         case 'M':
             Serial.printf("[MODO] %.0f (0=PD, 1=PD + LQG sombra)\n",evento.a);
@@ -37,19 +37,25 @@ static void imprimirEvento(const Evento &evento) {
         case 'E':
             Serial.printf("[LQG EQUILIBRIO] Hall: %.5f cm | PWM: %.4f | Ref: %.4f cm\n",evento.a,evento.b,evento.c);
             break;
-        case 'I':
-            Serial.printf("[PULSO INICIO] Tempo: %.6f s | Ensaio: %.6f s | Ref: %.2f cm\n",
-                evento.tempo / 1000000.0, evento.tempoEnsaio / 1000000.0, evento.a);
+        case 'C':
+            Serial.printf("[IDENT GANHOS] KP=%.5f | KD=%.5f | PoloHall=%.5f\n", evento.a, evento.b, evento.c);
             break;
-        case 'F':
-            Serial.printf("[PULSO FIM] Tempo: %.6f s | Ensaio: %.6f s | Ref: %.2f cm | Duracao: %.6f s\n",
-                evento.tempo / 1000000.0, evento.tempoEnsaio / 1000000.0, evento.a, evento.duracaoPulso / 1000000.0);
+        case 'U':
+            Serial.printf("[IDENT CONFIG] Base=%.5f | Beta=%.5f | PoloVel=%.5f\n", evento.a, evento.b, evento.c);
             break;
-        case 'X': {
+        case 'N':
+            Serial.printf("[IDENT INTEGRAL] KI=%.5f | PWM_I fixo=%.5f | Periodo D=%.0f ms\n", evento.a, evento.b, evento.c);
+            break;
+        case 'I': case 'D': case 'R': case 'F': case 'X': {
+            const char *nome = evento.tipo == 'I' ? "BASELINE" : evento.tipo == 'D' ? "DEGRAU" :
+                evento.tipo == 'R' ? "RECUPERACAO" : evento.tipo == 'F' ? "FIM" : "CANCELADO";
             const char *motivo = evento.motivo == 'x' ? "comando x" : evento.motivo == 'p' ? "controle pausado" :
-                evento.motivo == 'f' ? "falha de leitura" : evento.motivo == 'l' ? "limite superior" : "intervalo perdido";
-            Serial.printf("[PULSO CANCELADO] Tempo: %.6f s | Ensaio: %.6f s | Ref: %.2f cm | Duracao: %.6f s | Motivo: %s\n",
-                evento.tempo / 1000000.0, evento.tempoEnsaio / 1000000.0, evento.a, evento.duracaoPulso / 1000000.0, motivo);
+                evento.motivo == 'f' ? "falha de leitura" : evento.motivo == 'l' ? "limite superior" :
+                evento.motivo == 't' ? "intervalo de controle" : evento.motivo == 'a' ? "fora da faixa ou saturacao" :
+                evento.motivo == 'e' ? "baseline instavel" : "-";
+            Serial.printf("[IDENT %s] Tempo_us=%lu | Ensaio_us=%lu | Modo=%.0f | Etapa=%.0f | Ref=%.4f cm | Duracao_us=%lu | Motivo=%s\n",
+                nome, (unsigned long)evento.tempo, (unsigned long)evento.tempoEnsaio, evento.c, evento.b+1, evento.a,
+                (unsigned long)evento.duracaoIdent, motivo);
             break;
         }
         default: imprimirRespostaComando(evento); break;
